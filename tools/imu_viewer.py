@@ -57,6 +57,7 @@ class Session:
             magnetic_cal = load(args.mag_cal)
         self.compass = Compass(magnetic_cal, getattr(args, 'mag_axes', None))
         self.fusion = Fusion()
+        self.algorithm = None
         self.navigation = Navigation()
         self.gps_map = GPSMap()
         self.demo = Demo() if args.demo else None
@@ -84,13 +85,10 @@ class Session:
     def reference(self):
         if self.navigation.state in ('SLEEP_NOTICE','SLEEPING'):
             return
-        self.consume('# REFERENCE')
+        if self.navigation.state is None:
+            self.consume('# REFERENCE')
         if self.args.port:
             self.commands.put(b'r')
-
-    def matrix_test(self):
-        if self.args.port:
-            self.commands.put(b't')
 
     def consume(self, line):
         if self.log:
@@ -99,8 +97,18 @@ class Session:
             self.model.reference()
             return
         if line.startswith('#'):
+            if line.startswith('# ALGORITHM '):
+                self.algorithm = line.split()[2].rstrip(':')
+                self.fusion.reference = 'true north (manual)' if self.algorithm == 'A' else 'magnetic north'
             if line.startswith('# SENSOR '):
                 self.gps_map = GPSMap()
+                self.model.last = None
+                self.model.bias_valid = False
+                self.model.reference()
+            if line.startswith('# BIAS sensor_mdps='):
+                values=line.split('=',1)[1].split(';',1)[0].split(',')
+                self.model.bias=self.model.transform(tuple(int(v)/1000 for v in values))
+                self.model.bias_valid=True
             print(line, flush=True)
             if 'ERROR' in line:
                 self.model.ready = self.model.calibrating = False
@@ -124,7 +132,10 @@ class Session:
             if not self.gps_map.update(line):
                 self.bad += 1
             return
-        if line.startswith('RX,') or not line.strip():
+        if line.startswith('PROFILE,'):
+            print(line, flush=True)
+            return
+        if line.startswith(('RX,','PERF,','WINDOW,')) or not line.strip():
             return
         sample = parse(line)
         if sample is None:
@@ -190,7 +201,7 @@ def gui(session):
     import tkinter as tk
     from tkinter import ttk
     root = tk.Tk()
-    root.title('Find Home | Enter = home / sleep; sensor bench = level reference')
+    root.title('Find Home | Enter = home / sleep')
     height = min(1050 if session.compass.axes else 760,root.winfo_screenheight()-80)
     root.geometry(f'{1100 if session.compass.axes else 1000}x{height}')
     controls = ttk.Frame(root, padding=10)
@@ -245,12 +256,10 @@ def gui(session):
     readings = tk.StringVar()
     ttk.Label(body, textvariable=readings, font=('Consolas', 11), padding=10).pack(fill='x')
     ttk.Label(body, text='Board +X points toward POTI. Yaw is relative to start. '
-              '3D: relative gyro/gravity. Dial: home in navigator, north in bench. Comparison: magnetic headings. Field plots: sensor axes.'
+              '3D: development diagnostic only. Firmware A/B uses quaternion orientation. Dial: home; comparison: onboard headings.'
               if session.args.compass else
-              'Board +X points toward POTI. Yaw is relative to start. T: LED test; Enter: reference.', padding=8).pack(fill='x')
+              'Board +X points toward POTI. Yaw is relative to start. Enter: reference.', padding=8).pack(fill='x')
     root.bind('<Return>', lambda _: session.reference())
-    root.bind('<KeyPress-t>', lambda _: session.matrix_test())
-    root.bind('<KeyPress-T>', lambda _: session.matrix_test())
     root.bind('<Escape>', lambda _: root.destroy())
 
     def draw():
@@ -259,7 +268,7 @@ def gui(session):
         bias_ms = session.fusion.bias_ms
         source = 'STM32'
         if bias_ms is None:
-            source = 'Laptop reference'
+            source = 'Laptop diagnostic'
             bias_ms = 2000 if m.ready else min(2000,((m.last.tick-m.window[0].tick)&0xffffffff)) if m.window else 0
         calibration_status = (f' | {source} IMU calibration: {bias_ms/1000:.1f}/2 s'
                               if bias_ms < 2000 else '')
@@ -274,29 +283,32 @@ def gui(session):
             action.configure(text=session.navigation.button_text(),
                              state='disabled' if session.navigation.state in ('SLEEP_NOTICE','SLEEPING') else 'normal')
             state.set('Navigator: '+session.navigation.state+' | STM32 heading: '+str(session.fusion.state)+
+                      (f' | Algorithm {session.algorithm}' if session.algorithm else '')+
                       '\nLaptop IMU: '+m.message)
         state.set(state.get()+calibration_status)
         if session.args.compass:
+            if session.algorithm == 'A':
+                magnetic_frame.pack_forget()
             session.fusion.draw(fusion)
             session.compass.draw(magnetic)
             age = time.monotonic()-session.last_data if session.last_data is not None else float('inf')
-            up = m.up_vector()
-            if up is None and .9 <= norm(m.accel) <= 1.1:
-                up = tuple(v/norm(m.accel) for v in m.accel)
             compass_angle, compass_reason = session.compass.heading(
-                m.accel, m.last.tick if m.last else None, age, up)
+                m.accel, m.last.tick if m.last else None, age, m.up_vector())
             magnetic_text.set(session.compass.text() +
                               (f' | board axes: {session.compass.axes}'
                                if session.compass.axes else '')+
                               '\nCompass diagnostic: '+
                               (f'{compass_angle:.1f} deg CW | ' if compass_angle is not None else '')+
-                              compass_reason+(' | accelerometer tilt only' if not m.ready else ''))
+                              compass_reason)
+            if session.algorithm == 'A':
+                magnetic_text.set('Algorithm A: compass disabled. Manual true-north reference; IMU tracks through standby.')
             if session.compass.axes:
                 age = time.monotonic()-session.last_data if session.last_data is not None else float('inf')
-                target = session.navigation.heading() if session.navigation.state is not None else (
+                home_target = session.navigation.state not in (None, 'NO_HOME', 'CAPTURING')
+                target = session.navigation.heading() if home_target else (
                     session.fusion.heading() if session.fusion.state is not None else None)
                 session.compass.draw_heading(dial, m.accel, m.last.tick if m.last else None, age,
-                                            m.up_vector(),target,'H' if session.navigation.state else 'N')
+                                            fused=target, target='H' if home_target else 'N', up=m.up_vector())
         canvas.delete('all')
         width, height = canvas.winfo_width(), canvas.winfo_height()
         scale = min(width, height)*.47
@@ -331,7 +343,7 @@ def gui(session):
         canvas.create_text(*project(rotate(display_q, (.3, 0, .04))), text='POTI', fill='white')
         canvas.create_text(*project(rotate(display_q, (-.3, 0, .04))), text='BUTTONS', fill='white')
         canvas.create_text(12, 15, anchor='w', fill='white', text=(
-            'Laptop gyro/gravity orientation' if m.ready else
+            'Development 3D diagnostic (quaternion orientation)' if m.ready else
             m.message))
         roll, pitch, yaw = euler(display_q)
         rate = m.yaw_total/m.elapsed*60 if m.elapsed else 0

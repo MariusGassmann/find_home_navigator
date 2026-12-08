@@ -4,11 +4,9 @@
 #include "imu_port.h"
 #include "north_calibration.h"
 #include "main.h"
-#ifdef FIND_HOME_NAVIGATOR
 #include "navigator.h"
 #include "power.h"
 #include <math.h>
-#endif
 #include <inttypes.h>
 #include <stdio.h>
 
@@ -17,16 +15,56 @@ static UART_HandleTypeDef gps;
 static volatile uint8_t ring[2048];
 static volatile unsigned head, tail;
 static volatile uint32_t received, errors, dropped;
-static volatile uint32_t framing, noise, overrun;
+
+/* One live measurement per boot: 10 s settling, then 10 s processing.
+   Sensor reads/printing are outside the timed calls; IRQ time is included. */
+static struct {
+  uint64_t cycles[2];
+  uint32_t calls[2], since;
+  unsigned stage; /* 0: settling, 1: measuring, 2: finished */
+} profile;
+
+static void profile_add(unsigned sensor, uint32_t cycles) {
+  if (profile.stage != 1) return;
+  profile.cycles[sensor] += cycles;
+  ++profile.calls[sensor];
+}
+
+static void profile_update(bool ready, uint32_t now) {
+  if (profile.stage == 2) return;
+  if (!ready) {
+    profile.since=profile.stage=0;
+    for (unsigned i=0;i<2;++i) { profile.cycles[i]=0; profile.calls[i]=0; }
+    return;
+  }
+  if (!profile.since) profile.since=now;
+  if ((uint32_t)(now-profile.since)<10000) return;
+  if (profile.stage==0) {
+    profile.stage=1; profile.since=now;
+    printf("# PROFILE measuring live processing for 10 s\r\n");
+    return;
+  }
+#ifdef FIND_HOME_GYRO_ONLY
+  const char *algorithm="A";
+  bool enough=profile.calls[0]>=500;
+#else
+  const char *algorithm="B";
+  bool enough=profile.calls[0]>=500 && profile.calls[1]>=400;
+#endif
+  if (!enough) { profile_update(false,now); return; }
+  profile.stage=2;
+  printf("PROFILE,%s,hz=%" PRIu32 ",elapsed_ms=%" PRIu32
+         ",imu_calls=%" PRIu32 ",imu_cycles=%" PRIu64
+         ",mag_calls=%" PRIu32 ",mag_cycles=%" PRIu64 "\r\n",
+         algorithm,SystemCoreClock,now-profile.since,
+         profile.calls[0],profile.cycles[0],profile.calls[1],profile.cycles[1]);
+}
 
 /* One producer (ISR), one consumer (main); never print or use I2C in the ISR. */
 void USART3_IRQHandler(void) {
   uint32_t status = USART3->ISR;
   bool faulty = (status & (USART_ISR_ORE | USART_ISR_FE | USART_ISR_NE | USART_ISR_PE)) != 0;
   if (faulty) {
-    if (status & USART_ISR_FE) ++framing;
-    if (status & USART_ISR_NE) ++noise;
-    if (status & USART_ISR_ORE) ++overrun;
     USART3->ICR = USART_ICR_ORECF | USART_ICR_FECF | USART_ICR_NCF | USART_ICR_PECF;
     ++errors;
   }
@@ -74,6 +112,7 @@ static bool mag_write_reg(void *context, uint8_t reg, uint8_t value) {
   return HAL_I2C_Mem_Write(context, 0x2c << 1, reg, I2C_MEMADD_SIZE_8BIT, &value, 1, 5) == HAL_OK;
 }
 
+#ifndef FIND_HOME_GYRO_ONLY
 static bool start_compass(const mag_bus_t *bus) {
   mag_check_t check;
   bool ready = mag_init(bus, &check);
@@ -82,21 +121,8 @@ static bool start_compass(const mag_bus_t *bus) {
               check.operation, check.reg, check.expected, check.actual);
   return ready;
 }
+#endif
 
-/* Hex preserves malformed NMEA and binary data. USB 460800 provides room for
-   115200-baud GPS input plus hex expansion, compass samples and diagnostics. */
-static void raw_record(const uint8_t *data, unsigned size, uint32_t tick, uint32_t offset) {
-  static const char hex[] = "0123456789abcdef";
-  char line[320];
-  unsigned used = (unsigned)snprintf(line, sizeof line, "RX,%" PRIu32 ",%" PRIu32 ",", tick, offset);
-  for (unsigned i = 0; i < size; ++i) {
-    line[used++] = hex[data[i] >> 4]; line[used++] = hex[data[i] & 15];
-  }
-  line[used++] = '\r'; line[used++] = '\n';
-  if (HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)used, 30) != HAL_OK) Error_Handler();
-}
-
-#ifdef FIND_HOME_NAVIGATOR
 static void nav_record(const navigator_t *n, const gnss_t *g, uint32_t now) {
   matrix_frame_t frame = navigator_display(n,now);
   printf("NAV,%" PRIu32 ",%s,home_lat_e7=%" PRId32 ",home_lon_e7=%" PRId32
@@ -110,56 +136,57 @@ static void nav_record(const navigator_t *n, const gnss_t *g, uint32_t now) {
          n->count,g->satellites,g->hdop_x100,(unsigned)n->home_valid,
          (long)(n->declination*1000),(unsigned)frame.red,(unsigned)frame.green);
 }
-#endif
 
 void app_run(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   huart2.Init.BaudRate = 460800;
   if (HAL_UART_Init(&huart2) != HAL_OK) Error_Handler();
-  printf("# SENSOR v7: GPS 115200, USB 460800; RX + MAG + IMU + FUSE\r\n");
-#ifdef FIND_HOME_NAVIGATOR
+  printf("# SENSOR v7: GPS 115200, USB 460800; MAG + IMU + FUSE + NAV\r\n");
   navigator_t nav;
   navigator_init(&nav,(float)FIND_HOME_DECLINATION_DEG);
   printf("# NAVIGATOR Enter/r: capture home, cancel capture, or sleep; wake with board Enter\r\n");
   printf("# Declination east-positive mdeg=%ld; home is RAM-only and clears on reset\r\n",
          (long)(nav.declination*1000));
-#else
-  printf("# NORTH magnetic demo; Enter/r: level reference; calibration=" NORTH_CALIBRATION_ID "\r\n");
-#endif
   printf("# Calibration=" NORTH_CALIBRATION_ID "\r\n");
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  printf("# PROFILE build=" FIND_HOME_BUILD " cpu_hz=%" PRIu32
+         "; live profile: 10 s tracking then 10 s measuring; processing only, IRQ time included\r\n",SystemCoreClock);
   mag_bus_t bus = {&hi2c1, mag_read_reg, mag_write_reg, HAL_Delay};
+#ifdef FIND_HOME_GYRO_ONLY
+  bool mag_ready = false;
+  (void)mag_suspend(&bus); /* Optional attached compass: stop sampling; never read heading. */
+  nav.declination = 0; /* A is manually aligned to true north. */
+  printf("# ALGORITHM A: no compass; face TRUE north at first Enter; IMU tracks through standby\r\n");
+#else
   bool mag_ready = start_compass(&bus);
+  printf("# ALGORITHM B: quaternion IMU + compass; STOP2 standby\r\n");
+#endif
   imu_bus_t imu_bus = imu_port_init();
   north_t north;
   north_init(&north, &north_calibration);
-  imu_port_display(north_display(&north, HAL_GetTick()));
+  north_reference(&north); /* Bias is measured automatically once after reset. */
+  imu_port_display((matrix_frame_t){.red=0x525});
   imu_config_t config;
   bool imu_ready = imu_init(&imu_bus, &config);
   printf("# IMU init=%u ID=%02x expected=71\r\n", (unsigned)imu_ready, config.id);
   uart_init();
-  uint32_t imu_sequence = 0, reference = 0, changed = HAL_GetTick();
+  uint32_t imu_sequence = 0, reference = 0, attitude_reference = 0, changed = HAL_GetTick();
   GPIO_PinState previous = GPIO_PIN_SET, stable = GPIO_PIN_SET;
   gnss_t g = {0};
-  uint32_t last = HAL_GetTick(), prior_rx = 0, prior_faults = 0;
-  uint32_t offset = 0, mag_tick = last, mag_sequence = 0, mag_errors = 0, mag_overflows = 0;
-  uint32_t raw_tick = last, fusion_tick = last, prior_reference = 0;
-  uint8_t chunk[128];
-  unsigned size = 0;
+  uint32_t last = HAL_GetTick(), prior_faults = 0;
+  uint32_t mag_tick = last, mag_sequence = 0, mag_errors = 0, mag_overflows = 0;
+  uint32_t fusion_tick = last, prior_reference = 0;
   while (1) {
     uint32_t faults = errors + dropped;
     if (faults != prior_faults) {
       printf("# RX_LOSS errors=%" PRIu32 " dropped=%" PRIu32 "\r\n", errors, dropped);
       g.collecting = g.valid = false; g.ubx_phase = 0;
-      tail = head; size = 0; prior_faults = faults;
+      tail = head; prior_faults = faults;
     }
-    while (size < sizeof chunk && tail != head) {
-      uint8_t byte = ring[tail]; tail = (tail+1) % sizeof ring;
-      chunk[size++] = byte;
-      gnss_feed(&g, byte, HAL_GetTick());
-    }
-    if (size && (size == sizeof chunk || (uint32_t)(HAL_GetTick()-raw_tick) >= 10)) {
-      raw_record(chunk, size, HAL_GetTick(), offset);
-      offset += size; size = 0; raw_tick = HAL_GetTick();
+    while (tail != head) {
+      uint8_t byte=ring[tail]; tail=(tail+1)%sizeof ring;
+      gnss_feed(&g,byte,HAL_GetTick());
     }
     uint8_t command;
     if (HAL_UART_Receive(&huart2, &command, 1, 0) == HAL_OK) {
@@ -173,13 +200,17 @@ void app_run(void) {
       if (stable == GPIO_PIN_RESET) ++reference;
     }
     if (reference != prior_reference) {
-#ifdef FIND_HOME_NAVIGATOR
       nav_state_t before = nav.state;
       navigator_press(&nav,&g,now);
-      if (before == NAV_IDLE && nav.state == NAV_CAPTURE) north_reference(&north);
+      if (before == NAV_IDLE && nav.state == NAV_CAPTURE) {
+        profile_update(false,now);
+        attitude_reference = reference;
+#ifdef FIND_HOME_GYRO_ONLY
+        north_manual_reference(&north);
 #else
-      north_reference(&north);
+        north_reference(&north);
 #endif
+      }
       prior_reference = reference;
     }
     if (imu_ready) {
@@ -190,9 +221,18 @@ void app_run(void) {
         imu_ready = false;
       }
       if (result > 0) {
-        north_imu(&north, &sample, HAL_GetTick());
+        uint32_t tick = HAL_GetTick();
+        bool had_bias = north.imu.bias_valid;
+        uint32_t start=DWT->CYCCNT;
+        north_imu(&north, &sample, tick);
+        uint32_t cycles = DWT->CYCCNT-start;
+        if (!had_bias && north.imu.bias_valid)
+          printf("# BIAS sensor_mdps=%ld,%ld,%ld; retained until reset\r\n",
+                 (long)(north.imu.bias_raw[0]*17.5f),(long)(north.imu.bias_raw[1]*17.5f),
+                 (long)(north.imu.bias_raw[2]*17.5f));
+        profile_add(0,cycles);
         printf("IMU,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%d,%d,%d,%d,%d,%d\r\n",
-               HAL_GetTick(), imu_sequence++, reference, sample.accel[0], sample.accel[1],
+               HAL_GetTick(), imu_sequence++, attitude_reference, sample.accel[0], sample.accel[1],
                sample.accel[2], sample.gyro[0], sample.gyro[1], sample.gyro[2]);
       }
     }
@@ -203,23 +243,28 @@ void app_run(void) {
       if (result < 0) ++mag_errors;
       if (result == 2) ++mag_overflows;
       if (result > 0) {
-        north_mag(&north, &sample, HAL_GetTick());
+        uint32_t tick = HAL_GetTick();
+        uint32_t start=DWT->CYCCNT;
+        north_mag(&north, &sample, tick);
+        uint32_t cycles = DWT->CYCCNT-start;
+        if (!north.mag_used) profile_update(false,tick);
+        else profile_add(1,cycles);
         printf("MAG,%" PRIu32 ",%" PRIu32 ",%d,%d,%d,%u\r\n", now, mag_sequence++,
                sample.xyz[0], sample.xyz[1], sample.xyz[2], sample.status);
       }
     }
     now = HAL_GetTick();
-#ifdef FIND_HOME_NAVIGATOR
     north_state_t heading = north_state(&north,now);
     bool heading_ok = heading == NORTH_TRACKING || heading == NORTH_COASTING;
-    navigator_update(&nav,&g,heading_ok ? north.fused : NAN,heading == NORTH_COASTING,now);
+    profile_update(heading == NORTH_TRACKING && nav.state != NAV_SLEEP &&
+                   nav.state != NAV_SLEEP_NOTICE,now);
+    /* Saving home must not finish before the first stationary bias measurement. */
+    if (nav.state != NAV_CAPTURE || north.imu.bias_valid)
+      navigator_update(&nav,&g,heading_ok ? north.fused : NAN,heading == NORTH_COASTING,now);
     imu_port_display(navigator_display(&nav,now));
-#else
-    imu_port_display(north_display(&north, now));
-#endif
     if ((uint32_t)(now-fusion_tick) >= 100) {
       fusion_tick = now;
-      uint32_t bias_ms = north.imu.state == HEADING_TRACKING ? 2000 :
+      uint32_t bias_ms = north.imu.bias_valid ? 2000 :
           north.imu.state == HEADING_CALIBRATING && north.imu.count ? now-north.imu.start : 0;
       if (bias_ms > 2000) bias_ms = 2000;
       printf("FUSE,%" PRIu32 ",%s,%" PRId32 ",%" PRId32 ",%" PRId32 ",%u,%u,%" PRIu32 "\r\n",
@@ -228,29 +273,19 @@ void app_run(void) {
              north.compass_valid && (uint32_t)(now-north.mag_tick) <= 100 ?
                  (int32_t)(north.compass*1000) : INT32_MIN,
              north.aligned ? (int32_t)(north.fused*1000) : INT32_MIN,
-             north.sector, (unsigned)(north.mag_used && (uint32_t)(now-north.mag_tick) <= 100), bias_ms);
-#ifdef FIND_HOME_NAVIGATOR
+             nav.sector, (unsigned)(north.mag_used && (uint32_t)(now-north.mag_tick) <= 100), bias_ms);
       nav_record(&nav,&g,now);
-#endif
     }
     if ((uint32_t)(now-last) >= 1000) {
-      const char *state = received == prior_rx ? "NO_DATA" :
-                          gnss_fresh(&g, now) ? "FIX" :
-                          g.valid ? "STALE" : "NO_FIX";
-      printf("GNSS,%" PRIu32 ",%s,bytes=%" PRIu32 ",bytes_s=%" PRIu32
-             ",nmea=%" PRIu32 ",bad=%" PRIu32 ",ubx=%" PRIu32 ",ubx_bad=%" PRIu32 ",fixes=%" PRIu32
-             ",lat_e7=%" PRId32 ",lon_e7=%" PRId32 ",quality=%u,sat=%u,hdop_x100=%u"
-             ",age_ms=%" PRIu32 ",uart_errors=%" PRIu32 ",dropped=%" PRIu32
-             ",fe=%" PRIu32 ",ne=%" PRIu32 ",ore=%" PRIu32
-             ",mag_ready=%u,mag_samples=%" PRIu32
-             ",mag_errors=%" PRIu32 ",mag_overflows=%" PRIu32 "\r\n",
-             now, state, received, (received-prior_rx)*1000/(uint32_t)(now-last),
-             g.good, g.bad, g.ubx_good, g.ubx_bad, g.fixes, g.lat_e7, g.lon_e7, g.quality, g.satellites,
-             g.hdop_x100, g.fixes ? (uint32_t)(now-g.updated) : UINT32_MAX, errors, dropped,
-             framing, noise, overrun, (unsigned)mag_ready, mag_sequence, mag_errors, mag_overflows);
-      prior_rx = received; last = now;
+      const char *state = !received ? "NO_DATA" : gnss_fresh(&g,now) ? "FIX" : g.valid ? "STALE" : "NO_FIX";
+      printf("GNSS,%" PRIu32 ",%s,lat_e7=%" PRId32 ",lon_e7=%" PRId32
+             ",quality=%u,sat=%u,hdop_x100=%u,age_ms=%" PRIu32
+             ",uart_errors=%" PRIu32 ",dropped=%" PRIu32 "\r\n",
+             now,state,g.lat_e7,g.lon_e7,g.quality,g.satellites,g.hdop_x100,
+             g.fixes ? (uint32_t)(now-g.updated) : UINT32_MAX,errors,dropped);
+      last=now;
     }
-#ifdef FIND_HOME_NAVIGATOR
+#ifndef FIND_HOME_GYRO_ONLY
     if (nav.state == NAV_SLEEP) {
       nav_record(&nav,&g,now);
       printf("# POWER entering STOP2; GNSS stays powered; board Enter wakes\r\n");
@@ -259,7 +294,7 @@ void app_run(void) {
       HAL_NVIC_ClearPendingIRQ(USART3_IRQn);
       power_sleep(&imu_bus,&bus);
       /* Discard all pre-sleep input, position and attitude. RAM home survives. */
-      head = tail = 0; size = 0; g = (gnss_t){0};
+      head = tail = 0; g = (gnss_t){0};
       imu_bus = imu_port_init();
       imu_ready = imu_init(&imu_bus,&config);
       mag_ready = start_compass(&bus);
@@ -269,8 +304,9 @@ void app_run(void) {
       navigator_press(&nav,&g,now);
       north_reference(&north);
       ++reference; prior_reference = reference;
+      attitude_reference = reference;
       previous = stable = GPIO_PIN_RESET; changed = now;
-      last = raw_tick = mag_tick = fusion_tick = now; prior_rx = received;
+      last = mag_tick = fusion_tick = now;
     }
 #endif
     __WFI(); /* Active-mode idle: next UART byte or 1 ms SysTick resumes polling. */

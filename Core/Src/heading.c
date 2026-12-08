@@ -1,7 +1,5 @@
 #include "heading.h"
-#include "matrix.h"
 #include <math.h>
-#include <stddef.h>
 
 static void restart_window(heading_t *h) {
   h->count = 0;
@@ -9,15 +7,14 @@ static void restart_window(heading_t *h) {
 }
 
 void heading_reference(heading_t *h) {
-  *h = (heading_t){.state = HEADING_CALIBRATING};
+  float bias[3] = {h->bias_raw[0],h->bias_raw[1],h->bias_raw[2]};
+  bool valid = h->bias_valid;
+  *h = (heading_t){.state=HEADING_CALIBRATING, .bias_valid=valid};
+  for (unsigned i=0;i<3;++i) h->bias_raw[i]=bias[i];
 }
 
-void heading_update(heading_t *h, const imu_sample_t *s, uint32_t tick) {
-  heading_update_calibrated(h, s, tick, NULL);
-}
-
-void heading_update_calibrated(heading_t *h, const imu_sample_t *s, uint32_t tick,
-                               const float accel[3]) {
+void heading_update(heading_t *h, const imu_sample_t *s, uint32_t tick,
+                    const float accel[3]) {
   uint32_t dt = tick - h->tick;
   bool gap = h->timed && (dt == 0 || dt > 100);
   h->tick = tick;
@@ -27,39 +24,45 @@ void heading_update_calibrated(heading_t *h, const imu_sample_t *s, uint32_t tic
   bool clipped = false;
   for (unsigned i = 0; i < 3; ++i) {
     float a = s->accel[i] * 0.000061f, g = s->gyro[i] * 0.0175f;
-    float corrected = accel ? accel[i] : a;
+    float corrected = accel[i];
     a2 += corrected*corrected; g2 += g*g;
     if (a > 1.99f || a < -1.99f || g > 490 || g < -490) clipped = true;
   }
-  float z = accel ? accel[2] : s->accel[2] * 0.000061f;
+  float z = accel[2];
   /* Bias needs rest, not perfect level; permit up to 30 degrees of tilt. */
   bool level = a2 >= .81f && a2 <= 1.21f && z > 0 && z*z >= .75f*a2;
   if (h->state == HEADING_CALIBRATING) {
-    if (gap || clipped || !level || g2 > 9) { restart_window(h); return; }
-    if (!h->count) h->start = tick;
-    ++h->count;
-    for (unsigned i = 0; i < 3; ++i) {
-      int32_t raw = s->gyro[i];
-      h->sum[i] += raw;
-      h->squares[i] += (uint32_t)(raw*raw);
-    }
-    if ((uint32_t)(tick - h->start) < 2000 || h->count < 100) return;
-    for (unsigned i = 0; i < 3; ++i) {
-      float mean = (float)h->sum[i] / h->count;
-      /* Variance limit corresponds to 0.3 degrees/s standard deviation. */
-      if ((float)h->squares[i] / h->count - mean*mean > 293.88f) {
-        restart_window(h); return;
+    if (!h->bias_valid) {
+      if (gap || clipped || !level || g2 > 9) { restart_window(h); return; }
+      if (!h->count) h->start = tick;
+      ++h->count;
+      for (unsigned i = 0; i < 3; ++i) {
+        int32_t raw = s->gyro[i];
+        h->sum[i] += raw;
+        h->squares[i] += (uint32_t)(raw*raw);
       }
+      if ((uint32_t)(tick - h->start) < 2000 || h->count < 100) return;
+      for (unsigned i = 0; i < 3; ++i) {
+        float mean = (float)h->sum[i] / h->count;
+        /* Variance limit corresponds to 0.3 degrees/s standard deviation. */
+        if ((float)h->squares[i] / h->count - mean*mean > 293.88f) {
+          restart_window(h); return;
+        }
+      }
+      for (unsigned i = 0; i < 3; ++i) h->bias_raw[i] = (float)h->sum[i] / h->count;
+      h->bias_valid = true;
     }
-    for (unsigned i = 0; i < 3; ++i) h->bias_raw[i] = (float)h->sum[i] / h->count;
+    if (gap || clipped || !level) return;
     h->q[0] = 1;
-    if (accel) {
+    h->q[1] = h->q[2] = h->q[3] = 0;
+    {
       float norm = sqrtf(a2);
       h->q[0] = sqrtf((1 + z/norm)*.5f);
       h->q[1] = -accel[0]/(2*norm*h->q[0]);
       h->q[2] = -accel[1]/(2*norm*h->q[0]);
     }
-    h->yaw_deg = 0; h->sector = 0; h->direction_valid = true;
+    h->yaw_deg = atan2f(2*h->q[1]*h->q[2],1-2*h->q[2]*h->q[2])*57.29578f;
+    h->direction_valid = true;
     h->state = HEADING_TRACKING;
     return;
   }
@@ -71,8 +74,8 @@ void heading_update_calibrated(heading_t *h, const imu_sample_t *s, uint32_t tic
   float w = h->q[0], x = h->q[1], y = h->q[2], v = h->q[3];
   if (a2 >= .81f && a2 <= 1.21f) {
     float norm = sqrtf(a2);
-    float a[3] = {(accel ? accel[1] : s->accel[1]*.000061f)/norm,
-                 -(accel ? accel[0] : s->accel[0]*.000061f)/norm, z/norm};
+    float a[3] = {accel[1]/norm,
+                 -accel[0]/norm, z/norm};
     float up[3] = {2*(x*v-w*y), 2*(y*v+w*x), 1-2*(x*x+y*y)};
     /* Measured up cross predicted up; skip correction during large acceleration. */
     for (unsigned i = 0; i < 3; ++i)
@@ -96,5 +99,4 @@ void heading_update_calibrated(heading_t *h, const imu_sample_t *s, uint32_t tic
   h->direction_valid = forward_x*forward_x + forward_y*forward_y >= .030154f;
   if (!h->direction_valid) return;
   h->yaw_deg = atan2f(forward_y, forward_x)*57.29578f;
-  h->sector = matrix_sector(-h->yaw_deg,h->sector);
 }

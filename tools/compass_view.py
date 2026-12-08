@@ -80,7 +80,7 @@ class Compass:
         field = self.transform(self.points[-1])
         return tilt_heading(field, accel, self.calibration['field_uT'], up)
 
-    def draw_heading(self, canvas, accel, imu_tick, imu_age, up=None, fused=None, target='N'):
+    def draw_heading(self, canvas, accel, imu_tick, imu_age, fused=None, target='N', up=None):
         heading, reason = fused if fused is not None else self.heading(accel, imu_tick, imu_age, up)
         canvas.delete('all')
         width, height = canvas.winfo_width(), canvas.winfo_height()

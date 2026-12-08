@@ -9,6 +9,7 @@ MISSING = -2147483648
 class Fusion:
     def __init__(self):
         self.state = None
+        self.reference = 'magnetic north'
         self.bias_ms = None
         self.tick = None
         self.last_data = None
@@ -56,7 +57,7 @@ class Fusion:
         if self.state not in ('TRACKING', 'COASTING'):
             return None, self.state
         return self.angles[2], ('Gyro fallback: compass missing/rejected' if self.state == 'COASTING'
-                                else 'STM32 fused magnetic north')
+                                else 'STM32 heading: '+self.reference)
 
     def draw(self, canvas):
         canvas.delete('all')

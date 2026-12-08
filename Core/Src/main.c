@@ -10,7 +10,6 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "imu_test.h"
 #include "app.h"
 #include <stdio.h>
 /* USER CODE END Includes */
@@ -86,11 +85,7 @@ int main(void)
   MX_I2C1_Init();
   /* USER CODE BEGIN 2 */
 
-#ifndef FIND_HOME_IMU_TEST
   app_run();
-#else
-  imu_test_run();
-#endif
 
   /* USER CODE END 2 */
 

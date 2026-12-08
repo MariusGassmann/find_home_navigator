@@ -1,8 +1,7 @@
 """Six-pose accelerometer calibration; sensor-frame g in, corrected g out.
 
-Fit an axis-aligned ellipsoid to static gravity vectors. Unlike endpoint-only
-calibration, this does not require the six holds to be perfectly axis aligned.
-It cannot estimate cross-axis coupling, mounting rotation, or gyro scale.
+Use offset=(maximum+minimum)/2 and scale=2/(maximum-minimum).
+The six poses must be well aligned. Existing measured calibration is preserved.
 """
 import argparse
 import hashlib
@@ -14,37 +13,15 @@ from statistics import mean, pstdev
 from imu_model import BOARD_AXES, mounting, norm, parse
 
 
-def solve(matrix, target):
-    rows = [list(row) + [value] for row, value in zip(matrix, target)]
-    for col in range(len(rows)):
-        pivot = max(range(col, len(rows)), key=lambda i: abs(rows[i][col]))
-        rows[col], rows[pivot] = rows[pivot], rows[col]
-        divisor = rows[col][col]
-        if abs(divisor) < 1e-10:
-            raise ValueError('Insufficient independent orientations for calibration')
-        rows[col] = [v/divisor for v in rows[col]]
-        for i in range(len(rows)):
-            if i != col:
-                factor = rows[i][col]
-                rows[i] = [x-factor*y for x, y in zip(rows[i], rows[col])]
-    return [row[-1] for row in rows]
-
-
 def fit(vectors):
     if len(vectors) < 6:
-        raise ValueError('At least six independent stationary vectors required')
-    rows = [[*(x*x for x in v), *v] for v in vectors]
-    matrix = [[sum(r[i]*r[j] for r in rows) for j in range(6)] for i in range(6)]
-    coefficients = solve(matrix, [sum(r[i] for r in rows) for i in range(6)])
-    a, d = coefficients[:3], coefficients[3:]
-    if any(x <= 0 for x in a):
-        raise ValueError('Measurements do not define a physical ellipsoid')
-    offset = [-d[i]/(2*a[i]) for i in range(3)]
-    denominator = 1 + sum(a[i]*offset[i]**2 for i in range(3))
-    scale = [sqrt(x/denominator) for x in a]
-    if any(abs(x) > .15 for x in offset) or any(not .85 <= x <= 1.15 for x in scale):
-        raise ValueError('Implausible correction: inspect poses, units and sensor configuration')
-    return dict(offset_g=offset, scale=scale)
+        raise ValueError('Need six stationary poses: each axis up and down')
+    low = [min(v[i] for v in vectors) for i in range(3)]
+    high = [max(v[i] for v in vectors) for i in range(3)]
+    if any(high[i]-low[i] < 1.7 for i in range(3)):
+        raise ValueError('All three axes must span approximately -1 g to +1 g')
+    return dict(offset_g=[(high[i]+low[i])/2 for i in range(3)],
+                scale=[2/(high[i]-low[i]) for i in range(3)])
 
 
 def correct(vector, calibration):
@@ -140,6 +117,8 @@ def main():
     parser.add_argument('--output', required=True, help='Calibration JSON; loaded only when explicitly requested')
     parser.add_argument('--report', required=True, help='Analysis JSON including selected time windows')
     args = parser.parse_args()
+    if Path(args.output).exists() or Path(args.report).exists():
+        parser.error('Choose new output/report filenames; existing calibration is preserved')
     report = analyse(args.capture, args.axes)
     for path, value in [(args.output, report['calibration']), (args.report, report)]:
         output = Path(path)

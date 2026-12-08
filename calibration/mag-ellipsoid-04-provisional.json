@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "sensor": "QMC5883P",
+  "frame": "sensor_xyz",
+  "range_gauss": 8,
+  "counts_per_uT": 37.5,
+  "offset_uT": [
+    17.418244843781128,
+    -0.7549674126539792,
+    5.838591460563695
+  ],
+  "matrix": [
+    [
+      1.0342395200962784,
+      -0.009543624365586366,
+      -0.0044458157783310815
+    ],
+    [
+      -0.009543624365586418,
+      0.9703689883894616,
+      -0.008152622497650981
+    ],
+    [
+      -0.004445815778331086,
+      -0.0081526224976509,
+      0.9965976543163516
+    ]
+  ],
+  "field_uT": 46.15821730622984,
+  "quality": {
+    "training": {
+      "samples": 1508,
+      "coverage": true,
+      "rms_fraction": 0.019747443764380788,
+      "p95_fraction": 0.0403647802625563,
+      "max_fraction": 0.07723301894291801,
+      "accepted": true
+    },
+    "validation": {
+      "samples": 1793,
+      "coverage": true,
+      "rms_fraction": 0.08416138770737687,
+      "p95_fraction": 0.19201334802698722,
+      "max_fraction": 0.24641460860200626,
+      "accepted": false
+    },
+    "accepted": false
+  },
+  "method": "symmetric ellipsoid; determinant-one scale",
+  "status": "provisional demo trial; independent validation failed original limits",
+  "source": {
+    "captures/mag-fit-04.txt": "dd4169988318f97410879cab362ea59c5e2f84bc96587c1be3ef76e5538d7b01",
+    "captures/mag-check-04.txt": "37c55179ea6aa781d9f208075e46b19b491c6ce5d6391de7bdd6426bd2a52e80"
+  }
+}

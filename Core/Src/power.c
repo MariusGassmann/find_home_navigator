@@ -14,25 +14,10 @@ static bool pressed(void) {
   return HAL_GPIO_ReadPin(BTN_ENTER_GPIO_Port,BTN_ENTER_Pin) == GPIO_PIN_RESET;
 }
 
-static void fade_z(void) {
-  /* No output-enable pin on this shield: PWM complete latched SPI frames.
-     GPS reception is off, so this one-second animation cannot overrun its UART. */
-  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-  uint32_t start = HAL_GetTick(), period = SystemCoreClock/250;
-  uint32_t elapsed;
-  while ((elapsed = (uint32_t)(HAL_GetTick()-start)) < 1000) {
-    uint32_t remaining = 1000-elapsed;
-    uint32_t on = (uint32_t)((uint64_t)period*remaining/1000);
-    imu_port_display((matrix_frame_t){.green=DWT->CYCCNT%period < on ? 0x727 : 0});
-  }
-  imu_port_display((matrix_frame_t){0});
-}
-
 void power_sleep(const imu_bus_t *imu, const mag_bus_t *mag) {
   if (!imu_suspend(imu)) printf("# WARN IMU power-down not confirmed\r\n");
   if (!mag_suspend(mag)) printf("# WARN compass suspend not confirmed\r\n");
-  fade_z();
+  imu_port_display((matrix_frame_t){0});
   /* A held Enter must be released before it can be used to wake the board. */
   while (pressed()) HAL_Delay(10);
   HAL_Delay(30);

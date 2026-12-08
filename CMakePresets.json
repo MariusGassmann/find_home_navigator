@@ -6,9 +6,8 @@
             "hidden": true,
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
-		    "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
-            "cacheVariables": {
-            }
+            "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
+            "cacheVariables": {}
         },
         {
             "name": "Debug",
@@ -23,6 +22,22 @@
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release"
             }
+        },
+        {
+            "name": "Release-B",
+            "inherits": "Release",
+            "cacheVariables": {
+                "FIND_HOME_GYRO_ONLY": "OFF",
+                "FIND_HOME_ALLOW_PROVISIONAL_CALIBRATION": "ON",
+                "FIND_HOME_MAG_CALIBRATION": "${sourceDir}/calibration/mag-ellipsoid-04-provisional.json"
+            }
+        },
+        {
+            "name": "Release-A",
+            "inherits": "Release-B",
+            "cacheVariables": {
+                "FIND_HOME_GYRO_ONLY": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -33,6 +48,14 @@
         {
             "name": "Release",
             "configurePreset": "Release"
+        },
+        {
+            "name": "Release-B",
+            "configurePreset": "Release-B"
+        },
+        {
+            "name": "Release-A",
+            "configurePreset": "Release-A"
         }
     ]
 }

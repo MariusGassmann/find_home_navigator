@@ -16,18 +16,34 @@ void north_init(north_t *n, const north_calibration_t *cal) {
   *n = (north_t){.cal = cal};
 }
 void north_reference(north_t *n) {
+  heading_t imu=n->imu;
+  heading_reference(&imu);
   north_init(n, n->cal);
-  heading_reference(&n->imu);
+  n->imu=imu;
+}
+void north_manual_reference(north_t *n) {
+  north_reference(n);
+  n->manual = true;
 }
 
 void north_imu(north_t *n, const imu_sample_t *s, uint32_t tick) {
   float a[3];
   for (unsigned i = 0; i < 3; ++i)
     a[i] = (s->accel[i]*.000061f-n->cal->accel_offset[i])*n->cal->accel_scale[i];
-  heading_update_calibrated(&n->imu, s, tick, a);
+  heading_update(&n->imu, s, tick, a);
   n->accel[0] = a[1]; n->accel[1] = -a[0]; n->accel[2] = a[2];
   if (n->imu.state != HEADING_TRACKING) return;
   float *q = n->imu.q;
+  if (n->manual) {
+    if (!n->aligned) {
+      /* Tilt initialization can have a small quaternion yaw; subtract it too. */
+      n->candidate = atan2f(2*(q[1]*q[2]+q[0]*q[3]),1-2*(q[2]*q[2]+q[3]*q[3]))*57.29578f;
+      n->aligned = true; n->gyro = n->fused = 0;
+    } else if (n->imu.direction_valid) {
+      n->gyro = n->fused = positive(n->candidate-n->imu.yaw_deg);
+    }
+    return;
+  }
   if (!n->imu.direction_valid || 1-2*(q[1]*q[1]+q[2]*q[2]) <= 0) {
     n->aligned = false; n->align_count = 0; return;
   }
@@ -41,6 +57,7 @@ void north_imu(north_t *n, const imu_sample_t *s, uint32_t tick) {
 }
 
 void north_mag(north_t *n, const mag_sample_t *s, uint32_t tick) {
+  if (n->manual) return; /* A must never use even an initial magnetic reference. */
   uint32_t dt = tick-n->mag_tick;
   n->mag_tick = tick;
   n->mag_used = n->compass_valid = false;
@@ -81,14 +98,13 @@ void north_mag(north_t *n, const mag_sample_t *s, uint32_t tick) {
     if ((uint32_t)(tick-n->align_start) < 200 || n->align_count < 8) return;
     n->gyro = n->fused = n->compass;
     n->last_yaw = n->imu.yaw_deg;
-    n->sector = (unsigned)((n->fused+22.5f)/45) % 8;
     n->aligned = true;
   } else {
     float error = wrap(n->compass-n->fused);
     if (fabsf(error) > 30) goto rejected;
-    /* Five-second time constant; never integrate a long missing interval. */
+    /* Complementary correction, tau=5 seconds. */
     if (dt > 100) dt = 20;
-    n->fused = positive(n->fused + (1-expf(-(float)dt*.0002f))*error);
+    n->fused = positive(n->fused + ((float)dt/(5000+dt))*error);
   }
   n->accepted = tick;
   n->mag_used = true;
@@ -101,7 +117,9 @@ north_state_t north_state(const north_t *n, uint32_t tick) {
   if (n->imu.state == HEADING_WAITING) return NORTH_WAITING;
   if (n->imu.state == HEADING_INVALID || !n->imu.timed ||
       (uint32_t)(tick-n->imu.tick) > 100) return NORTH_UNRELIABLE;
-  if (n->imu.state == HEADING_CALIBRATING) return NORTH_CALIBRATING;
+  if (n->imu.state == HEADING_CALIBRATING)
+    return n->imu.bias_valid ? NORTH_ALIGNING : NORTH_CALIBRATING;
+  if (n->manual) return n->aligned && n->imu.direction_valid ? NORTH_TRACKING : NORTH_UNRELIABLE;
   if (!n->aligned) return NORTH_ALIGNING;
   uint32_t age = tick-n->accepted;
   return age > 2000 ? NORTH_UNRELIABLE : age > 500 ? NORTH_COASTING : NORTH_TRACKING;
@@ -109,17 +127,4 @@ north_state_t north_state(const north_t *n, uint32_t tick) {
 const char *north_state_name(north_state_t state) {
   static const char *names[] = {"WAITING", "CALIBRATING", "ALIGNING", "TRACKING", "COASTING", "UNRELIABLE"};
   return names[state];
-}
-matrix_frame_t north_display(north_t *n, uint32_t tick) {
-  north_state_t state = north_state(n, tick);
-  if (state == NORTH_CALIBRATING || state == NORTH_ALIGNING) {
-    uint16_t dot = tick/250 % 2 ? 0x20 : 0;
-    return (matrix_frame_t){dot, dot};
-  }
-  if (state != NORTH_TRACKING && state != NORTH_COASTING)
-    return (matrix_frame_t){.red = 0x525}; /* 3x3 X; fourth column off. */
-  n->sector = matrix_sector(n->fused,n->sector);
-  matrix_frame_t frame = matrix_pointer(n->sector);
-  if (state == NORTH_COASTING) frame.red |= frame.green;
-  return frame;
 }

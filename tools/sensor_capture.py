@@ -1,4 +1,4 @@
-"""Capture GNSS/compass diagnostics, preserving RX hex and raw MAG records."""
+"""Capture raw IMU/MAG and decoded GNSS/navigation diagnostics."""
 import argparse
 import math
 from datetime import datetime, timezone
@@ -38,7 +38,7 @@ def main():
                     if data:
                         log.write(data)
                         log.flush()
-                        if not data.startswith((b'RX,', b'MAG,', b'IMU,', b'FUSE,', b'NAV,')):
+                        if not data.startswith((b'RX,', b'MAG,', b'IMU,', b'FUSE,', b'NAV,', b'PERF,')):
                             print(data.decode('ascii', errors='replace'), end='', flush=True)
             except KeyboardInterrupt:
                 reason = 'ctrl_c'

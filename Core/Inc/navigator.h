@@ -30,7 +30,7 @@ void navigator_press(navigator_t *n, const gnss_t *g, uint32_t tick);
 void navigator_update(navigator_t *n, const gnss_t *g, float heading, bool coasting, uint32_t tick);
 const char *navigator_status(const navigator_t *n);
 matrix_frame_t navigator_display(const navigator_t *n, uint32_t tick);
-/* Great-circle distance and initial true bearing, coordinates in degrees * 1e7. */
+/* Local distance and true bearing (short distances only), coordinates in degrees * 1e7. */
 bool navigator_geometry(int32_t lat, int32_t lon, int32_t dest_lat, int32_t dest_lon,
                         float *distance_m, float *bearing_deg);
 #endif

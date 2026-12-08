@@ -8,17 +8,15 @@ bool navigator_geometry(int32_t lat, int32_t lon, int32_t dest_lat, int32_t dest
   if (lat < -900000000 || lat > 900000000 || dest_lat < -900000000 || dest_lat > 900000000 ||
       lon < -1800000000 || lon > 1800000000 || dest_lon < -1800000000 || dest_lon > 1800000000)
     return false;
-  const double rad = 1.7453292519943296e-9; /* radians per e7 degree */
-  double a = lat*rad, b = dest_lat*rad, dl = ((int64_t)dest_lon-lon)*rad;
-  double s = sin((b-a)*.5), t = sin(dl*.5);
-  double h = s*s+cos(a)*cos(b)*t*t;
-  if (h > 1) h = 1;
-  if (h < 0) h = 0;
-  *distance = (float)(12742017.6*atan2(sqrt(h),sqrt(1-h)));
-  double x = cos(a)*sin(b)-sin(a)*cos(b)*cos(dl), y = sin(dl)*cos(b);
-  *bearing = (float)(atan2(y,x)*57.29577951308232);
-  if (*bearing < 0) *bearing += 360;
-  if (*bearing >= 360) *bearing = 0;
+  /* Local flat-earth approximation: sufficient for the short grass-field demo. */
+  const double rad=1.7453292519943296e-9, radius=6371008.8;
+  double north=((int64_t)dest_lat-lat)*rad*radius;
+  double delta_lon=remainder(((int64_t)dest_lon-lon)*rad,6.283185307179586);
+  double east=delta_lon*radius*cos(((int64_t)lat+dest_lat)*.5*rad);
+  *distance=(float)hypot(north,east);
+  *bearing=(float)(atan2(east,north)*57.29577951308232);
+  if (*bearing<0) *bearing+=360;
+  if (*bearing>=360) *bearing=0;
   return true;
 }
 

@@ -84,6 +84,7 @@ class Attitude:
         self.gain, self.subtract_bias = gain, subtract_bias
         self.q = (1., 0., 0., 0.)
         self.bias = (0., 0., 0.)
+        self.bias_valid = False
         self.accel = self.gyro = (0., 0., 0.)
         self.raw_accel = (0., 0., 0.)
         self.last = None
@@ -102,7 +103,7 @@ class Attitude:
         self.ready = False
         self.calibrating = True
         self.window = []
-        self.message = 'Hold still for 2 s; tilt up to 30 deg (gyro bias calibration)'
+        self.message = 'Reference: retained gyro bias' if self.bias_valid else 'Hold still for 2 s; tilt up to 30 deg'
 
     def update(self, s):
         self.raw_accel = self.transform(s.accel)
@@ -124,23 +125,27 @@ class Attitude:
         if self.calibrating:
             # Bias calibration permits moderate tilt, matching onboard startup.
             level = .9 <= norm(a) <= 1.1 and a[2] / norm(a) >= cos(radians(30))
-            if not level or norm(g) > 3:
-                self.window = []
-                self.message = 'Calibration waiting: hold still, component side up, tilt <=30 deg'
+            if not self.bias_valid:
+                if not level or norm(g) > 3:
+                    self.window = []
+                    self.message = 'Calibration waiting: hold still, component side up, tilt <=30 deg'
+                    return
+                self.window.append(s)
+                span = ((s.tick - self.window[0].tick) & 0xffffffff) / 1000
+                if span < 2 or len(self.window) < 100:
+                    self.message = f'Level/still calibration: {span:.1f}/2.0 s'
+                    return
+                vectors = [self.transform(p.gyro) for p in self.window]
+                mean = tuple(sum(v[i] for v in vectors)/len(vectors) for i in range(3))
+                deviation = max(sqrt(sum((v[i]-mean[i])**2 for v in vectors)/len(vectors)) for i in range(3))
+                if deviation > .3:
+                    self.window = []
+                    self.message = 'Calibration restarted: angular motion/noise >0.3 dps'
+                    return
+                self.bias = mean
+                self.bias_valid = True
+            if not level:
                 return
-            self.window.append(s)
-            span = ((s.tick - self.window[0].tick) & 0xffffffff) / 1000
-            if span < 2 or len(self.window) < 100:
-                self.message = f'Level/still calibration: {span:.1f}/2.0 s'
-                return
-            vectors = [self.transform(p.gyro) for p in self.window]
-            mean = tuple(sum(v[i] for v in vectors)/len(vectors) for i in range(3))
-            deviation = max(sqrt(sum((v[i]-mean[i])**2 for v in vectors)/len(vectors)) for i in range(3))
-            if deviation > .3:
-                self.window = []
-                self.message = 'Calibration restarted: angular motion/noise >0.3 dps'
-                return
-            self.bias = mean  # Measured once; never auto-learned while navigating.
             self.q = (1., 0., 0., 0.)
             if self.gain:
                 x, y, z = (v/norm(a) for v in a)
